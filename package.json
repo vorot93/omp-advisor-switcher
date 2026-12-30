@@ -2,12 +2,13 @@
   "name": "omp-advisor-switcher",
   "private": true,
   "type": "module",
-  "omp": { "extensions": ["./index.ts"] },
+  "omp": { "extensions": ["./index.ts"], "skills": ["./skills"] },
   "scripts": {
     "test": "bun test",
     "typecheck": "tsc --noEmit --strict --module preserve --target esnext --types bun --skipLibCheck index.ts chains.test.ts index.test.ts"
   },
   "devDependencies": {
+    "@oh-my-pi/omptype": "19.8.16",
     "@oh-my-pi/pi-ai": "19.8.16",
     "@oh-my-pi/pi-catalog": "19.8.16",
     "@oh-my-pi/pi-coding-agent": "19.8.16",
