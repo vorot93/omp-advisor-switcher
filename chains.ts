@@ -23,18 +23,30 @@ export function effortOf(candidate: string) {
 }
 
 export function parseChains(input: unknown): Map<string, string[][]> {
-  const result = new Map<string, string[][]>();
-  if (input === undefined) return result;
-  const options = mapping(input, "advisorSwitcher");
+  return parseScope(input).chains;
+}
+
+export interface Scope {
+  chains: Map<string, string[][]>;
+  reviewTranscripts: boolean | "invalid";
+}
+
+export function parseScope(input: unknown): Scope {
+  const options = input === undefined ? {} : mapping(input, "advisorSwitcher");
   for (const key of Object.keys(options)) {
-    if (key !== "chains") throw new Error(`advisorSwitcher.${key}: unknown option`);
+    if (key !== "chains" && key !== "reviewTranscripts") throw new Error(`advisorSwitcher.${key}: unknown option`);
   }
+  const { reviewTranscripts = false } = options;
+  const result: Scope = {
+    chains: new Map(),
+    reviewTranscripts: typeof reviewTranscripts === "boolean" ? reviewTranscripts : "invalid",
+  };
   if (options.chains === undefined) return result;
   const chains = mapping(options.chains, "advisorSwitcher.chains");
   for (const [writer, chain] of Object.entries(chains)) {
     const path = `advisorSwitcher.chains.${writer}`;
     if (!modelId.test(writer)) throw new Error(`${path}: expected provider/model without an effort`);
-    result.set(writer, list(chain, path).map((slot, index) => {
+    result.chains.set(writer, list(chain, path).map((slot, index) => {
       const slotPath = `${path}[${index}]`;
       const seen = new Set<string>();
       return list(slot, slotPath).map((candidate, position) => {

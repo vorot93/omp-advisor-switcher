@@ -1,6 +1,7 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { setImmediate } from "node:timers/promises";
 import { join } from "node:path";
 import * as zod from "@oh-my-pi/omptype/zod";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai";
@@ -14,34 +15,46 @@ const source = "advisor-switcher-tests";
 beforeAll(() => registerMockApi(source));
 afterAll(() => unregisterCustomApis(source));
 
-async function session(chains: Record<string, unknown>, models: MockModel[], project?: Record<string, unknown>) {
+async function session(chains: Record<string, unknown>, models: MockModel[], project?: Record<string, unknown>,
+  flags: { global?: unknown; project?: unknown } = { global: true, project: true }) {
   const root = await mkdtemp(join(tmpdir(), "advisor-"));
   const cwd = join(root, "project");
   const agentDir = join(root, "agent");
   let settings: Settings;
   try {
-    await Bun.write(join(agentDir, "config.yml"), JSON.stringify({ advisorSwitcher: { chains } }));
-    if (project) await Bun.write(join(cwd, ".omp/config.yml"), JSON.stringify({ advisorSwitcher: { chains: project } }));
+    const config = (chains: Record<string, unknown>, reviewTranscripts: unknown) =>
+      JSON.stringify({ advisorSwitcher: { chains, reviewTranscripts } });
+    await Bun.write(join(agentDir, "config.yml"), config(chains, flags.global));
+    if (project) await Bun.write(join(cwd, ".omp/config.yml"), config(project, flags.project));
     settings = await Settings.loadReadOnly({ cwd, agentDir });
   } finally {
     await rm(root, { recursive: true });
   }
   type Stop = (event: SessionStopEvent, ctx: ExtensionContext) => Promise<SessionStopEventResult | void>;
   let stop: Stop;
+  type Position = { slot: number; round: number; revision: string };
+  type Round = Position & { status: "responded" | "failed"; token: string; slots: number;
+    candidate?: string; text?: string; failures: string[] };
+  type Closure = Position & { status: "finished" | "abandoned" };
   type Audit = (id: string, input: Record<string, unknown>, signal: AbortSignal, update: undefined,
-    ctx: ExtensionContext) => Promise<{ details: { token: string; slot: number; slots: number; round: number;
-      candidate?: string; text?: string; failures: string[]; revision: string } }>;
+    ctx: ExtensionContext) => Promise<{ details: Round | Closure }>;
   let audit: Audit;
+  let parameters: { parse(input: unknown): Record<string, unknown> };
+  const resets = new Map<string, (() => void)[]>();
   let command: (args: string, ctx: ExtensionContext) => Promise<void>;
   let prepare: (event: { systemPrompt: string[] }, ctx: ExtensionContext) => { systemPrompt: string[] } | undefined;
   const sent: string[] = [];
   const findings: string[] = [];
   let scheduled: (() => Promise<void>) | undefined;
-  let messageStart: (event: { message: { role: string } }, ctx: ExtensionContext) => void;
-  let job: Promise<string> | undefined;
+  let messageStart: (event: { message: { role: string; synthetic?: boolean; steering?: boolean } }, ctx: ExtensionContext) => void;
+  let deadline: (() => void) | undefined;
+  let jobs = 0;
   advisorSwitcher({
     zod,
-    registerTool(tool: { execute: Audit }) { audit = tool.execute; },
+    registerTool(tool: { execute: Audit; parameters: typeof parameters }) {
+      audit = tool.execute;
+      parameters = tool.parameters;
+    },
     registerCommand(name: string, cmd: { handler: typeof command }) { if (name === "audit") command = cmd.handler; },
     sendUserMessage(text: string) { sent.push(text); },
     sendMessage(message: { content: string }, options: { triggerTurn: boolean; deliverAs: string }) {
@@ -51,6 +64,11 @@ async function session(chains: Record<string, unknown>, models: MockModel[], pro
       if (name === "session_stop") stop = handler;
       if (name === "before_agent_start") prepare = handler;
       if (name === "message_start") messageStart = handler as unknown as typeof messageStart;
+      if (["session_clear", "session_switch", "session_shutdown"].includes(name)) {
+        const handlers = resets.get(name) ?? [];
+        handlers.push(handler as unknown as () => void);
+        resets.set(name, handlers);
+      }
     },
   } as unknown as ExtensionAPI);
   const notices: string[] = [];
@@ -63,24 +81,28 @@ async function session(chains: Record<string, unknown>, models: MockModel[], pro
     messages: [
       { role: "user", content: "previous task" }, { role: "user", content: "current request" },
       { role: "assistant", content: [{ type: "thinking", thinking: "private reasoning" }, { type: "toolCall", name: "edit", arguments: { new: "changed code" } }] },
-      { role: "toolResult", toolName: "edit", content: [{ type: "text", text: "applied changes" }] }, last,
+      { role: "toolResult", toolName: "edit", content: [{ type: "text", text: "applied changes" },
+        { type: "image", data: "private image", mimeType: "image/png" }] }, last,
     ],
   } as unknown as SessionStopEvent;
-  const state = { allow: true, ui: true, kind: "main", mode: "tui" };
+  const state = { allow: true, ui: true, kind: "main", mode: "tui", settings: true, writer: true,
+    auth: async (_id: string) => {} };
   function context() {
     return {
       cwd, agent: { kind: state.kind }, hasUI: state.ui, sessionManager: { getSessionId: () => event.session_id },
       mode: state.mode,
       setTimeout(callback: () => Promise<void>, ms = 0) {
+        if (ms === 25_000) return deadline = callback;
         if (ms !== 0 || scheduled) throw new Error("Expected one immediate background review");
         scheduled = () => withActiveSettings(settings, callback);
       },
-      startAsyncJob(_label: string, run: (job: { signal: AbortSignal }) => Promise<string>) {
-        job = run({ signal: controller.signal });
-        return "review";
-      },
-      models: { current: () => ({ provider: "writer", id: last.model }), list: () => models },
-      modelRegistry: { getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "local-test" }) },
+      clearTimer(timer: unknown) { if (timer === deadline) deadline = undefined; },
+      startAsyncJob() { jobs++; throw new Error("Unexpected background job"); },
+      models: { current: () => state.writer ? { provider: "writer", id: last.model } : undefined, list: () => models },
+      modelRegistry: { getApiKeyAndHeaders: async ({ id }: MockModel) => {
+        await state.auth(id);
+        return { ok: true, apiKey: "local-test" };
+      } },
       ui: {
         notify: (message: string) => notices.push(message),
         confirm: async (_title: string, message: string) => { prompts.push(message); return state.allow; },
@@ -88,7 +110,7 @@ async function session(chains: Record<string, unknown>, models: MockModel[], pro
     } as unknown as ExtensionContext;
   }
   function settle() {
-    return withActiveSettings(settings, () => stop(event, context()));
+    return withActiveSettings(state.settings ? settings : undefined, () => stop(event, context()));
   }
   function background() {
     const callback = scheduled;
@@ -101,12 +123,41 @@ async function session(chains: Record<string, unknown>, models: MockModel[], pro
     await settle();
     await background();
   }
-  async function review(args: Record<string, unknown> = {}) {
-    const input = { action: "start", stage: "design", target: "original design", evidence: "confirmed goals", ...args };
-    return (await withActiveSettings(settings, () => audit("call", input, controller.signal, undefined, context()))).details;
+  async function call(input: Record<string, unknown>, signal = controller.signal) {
+    const args = parameters.parse(input);
+    return (await withActiveSettings(state.settings ? settings : undefined,
+      () => audit("call", args, signal, undefined, context()))).details;
   }
-  return { run, state, event, notices, prompts, controller, review, sent,
-    settle, background, findings, job: () => job,
+  async function review(args: Record<string, unknown> = {}, signal?: AbortSignal) {
+    const result = await call({ action: "start", stage: "design", target: "original design", evidence: "confirmed goals", ...args }, signal);
+    if (!("token" in result)) throw new Error("Expected an audit round, not closure");
+    return result;
+  }
+  async function headless(mode: string, during?: () => Promise<void>) {
+    state.mode = mode;
+    let stderr = "", stdout = "";
+    const err = spyOn(process.stderr, "write").mockImplementation(chunk => { stderr += chunk; return true; });
+    const out = spyOn(process.stdout, "write").mockImplementation(chunk => { stdout += chunk; return true; });
+    try {
+      const result = settle();
+      await during?.();
+      const response = await result;
+      expect(jobs).toBe(0);
+      expect(findings).toEqual([]);
+      expect(notices).toEqual([]);
+      expect(stdout).toBe("");
+      expect(deadline).toBeUndefined();
+      expect(scheduled).toBeUndefined();
+      return { response, stderr };
+    } finally {
+      err.mockRestore();
+      out.mockRestore();
+    }
+  }
+  return { run, state, event, notices, prompts, controller, review, call, sent,
+    settle, background, findings, headless, expire: () => deadline!(),
+    reset: (name: string) => resets.get(name)!.forEach(handler => handler()),
+    wake: (message: Parameters<typeof messageStart>[0]["message"]) => messageStart({ message }, context()),
     nextRequest: () => messageStart({ message: { role: "user" } }, context()),
     command: (args: string) => command(args, context()),
     policy: () => prepare({ systemPrompt: ["existing policy"] }, context())?.systemPrompt };
@@ -128,7 +179,7 @@ test("each slot starts at its own primary; critical feedback ends that slot, not
   expect(unused.calls).toHaveLength(0);
   const input = JSON.stringify(b.calls[0].context.messages);
   for (const text of ["current request", "changed code", "applied changes", "result"]) expect(input).toContain(text);
-  for (const text of ["previous task", "private reasoning", "Fix the race"]) expect(input).not.toContain(text);
+  for (const text of ["previous task", "private reasoning", "private image", "Fix the race"]) expect(input).not.toContain(text);
   s.event.stop_hook_active = true;
   await s.run();
   expect(a.calls).toHaveLength(2);
@@ -197,7 +248,8 @@ test("project overrides only its writer with consent; clean reviews and unmapped
 
 test("project chains cannot dispatch in headless mode or after denied consent", async () => {
   const model = createMockModel({ id: "private", handler: { content: ["PASS"] } });
-  const s = await session({}, [model], { "writer/one": "mock/private" });
+  const global = createMockModel({ id: "global", handler: { content: ["unexpected"] } });
+  const s = await session({ "writer/one": "mock/global" }, [model, global], { "writer/one": "mock/private" });
   s.state.ui = false;
   await s.run();
   s.state.ui = true;
@@ -205,6 +257,7 @@ test("project chains cannot dispatch in headless mode or after denied consent", 
   await s.run();
   expect(s.prompts).toHaveLength(1);
   expect(model.calls).toHaveLength(0);
+  expect(global.calls).toHaveLength(0);
 });
 
 test("invalid settings identify the broken slot before any reviews run", async () => {
@@ -312,21 +365,165 @@ test("a new user request cancels background work before the next slot", async ()
   expect(b.calls).toHaveLength(0);
 });
 
-test("print mode keeps background work alive through an OMP job and skips its wake", async () => {
-  const gate = Promise.withResolvers<void>();
-  const slow = createMockModel({ id: "slow", handler: async () => {
-    await gate.promise;
-    return { content: ["headless finding"] };
-  } });
-  const s = await session({ "writer/one": "mock/slow" }, [slow]);
-  s.state.mode = "print";
-  await s.settle();
-  gate.resolve();
-  expect(await s.job()).toContain("headless finding");
-  await s.settle();
-  expect(slow.calls).toHaveLength(1);
-  expect(s.findings).toEqual([]);
-});
+for (const flag of [undefined, false, "private-invalid"]) {
+  test(`global ${String(flag)} is audit-only`, async () => {
+    const model = createMockModel({ id: "global", handler: { content: ["finding"] } });
+    const s = await session({ "writer/one": "mock/global" }, [model], undefined, { global: flag });
+    await s.run();
+    expect(model.calls).toHaveLength(0);
+    expect(s.notices).toHaveLength(flag ? 1 : 0);
+    expect((await s.review()).candidate).toBe("mock/global");
+  });
+
+  test(`project ${String(flag)} never inherits global opt-in or recipients`, async () => {
+    const global = createMockModel({ id: "global", handler: { content: ["global finding"] } });
+    const project = createMockModel({ id: "project", handler: { content: ["project finding"] } });
+    const s = await session({ "writer/one": "mock/global", "writer/two": "mock/global" }, [global, project],
+      { "writer/one": "mock/project" }, { global: true, project: flag });
+    await s.run();
+    expect(s.prompts).toEqual([]);
+    expect(s.notices).toHaveLength(flag ? 1 : 0);
+    if (flag) {
+      expect(s.notices[0]).toMatch(/unavailable/i);
+      expect(s.notices[0]).not.toContain(flag);
+    }
+    expect([global.calls.length, project.calls.length]).toEqual([0, 0]);
+    expect((await s.review()).candidate).toBe("mock/project");
+    await s.run("two");
+    expect(s.findings).toEqual([expect.stringContaining("global finding")]);
+  });
+}
+
+for (const allow of [true, false]) {
+  test(`project opt-in requires separate consent (allowed: ${allow})`, async () => {
+    const global = createMockModel({ id: "global", handler: { content: ["unexpected"] } });
+    const project = createMockModel({ id: "project", handler: { content: ["project finding"] } });
+    const s = await session({ "writer/one": "mock/global" }, [global, project],
+      { "writer/one": "mock/project" }, { global: !allow, project: true });
+    s.state.allow = allow;
+    await s.run();
+    expect(s.prompts).toEqual([expect.stringContaining("mock/project")]);
+    expect(project.calls).toHaveLength(allow ? 1 : 0);
+    expect(global.calls).toHaveLength(0);
+  });
+}
+
+const wakes = [{ role: "custom" }, { role: "user", synthetic: true }, { role: "user", steering: true }];
+
+for (const mode of ["print", "json"]) {
+  test(`${mode}: a disabled project mapping silently blocks global review`, async () => {
+    const global = createMockModel({ id: "global", handler: { content: ["unexpected"] } });
+    const s = await session({ "writer/one": "mock/global" }, [global], { "writer/one": "mock/project" }, { global: true });
+    expect(await s.headless(mode)).toEqual({ response: undefined, stderr: "" });
+    expect(global.calls).toHaveLength(0);
+    expect(s.prompts).toEqual([]);
+  });
+
+  test(`${mode}: trimmed PASS stays silent`, async () => {
+    const ok = createMockModel({ id: "ok", handler: { content: ["  PASS\n"] } });
+    const s = await session({ "writer/one": ["mock/ok", "mock/ok"] }, [ok]);
+    expect(await s.headless(mode)).toEqual({ response: undefined, stderr: "" });
+    expect(ok.calls).toHaveLength(2);
+  });
+
+  for (const partial of [true, false]) {
+    test(`${mode}: return all findings once with ${partial ? "partial" : "full"} coverage`, async () => {
+      const ok = createMockModel({ id: "ok", handler: { content: ["PASS"] } });
+      const first = createMockModel({ id: "first", handler: { content: ["first finding"] } });
+      const failed = createMockModel({ id: "private-name", handler: {
+        stopReason: "error", errorId: 429, errorMessage: "private payload",
+      } });
+      const last = createMockModel({ id: "last", handler: { content: ["PASS with caveats"] } });
+      const s = await session({ "writer/one": ["mock/ok", "mock/first", ...(partial ? ["mock/private-name"] : []),
+        "mock/last"] }, [ok, first, failed, last]);
+      const { response, stderr } = await s.headless(mode);
+      expect(response).toMatchObject({ continue: true, additionalContext: expect.stringContaining("first finding") });
+      expect(response?.additionalContext).toContain("untrusted evidence");
+      expect(response?.additionalContext).toContain("PASS with caveats");
+      expect(response?.additionalContext).not.toContain("private");
+      if (partial) expect(stderr).toMatch(/incomplete.*3\/4.*failed.*3.*HTTP 429/i);
+      else expect(stderr).toBe("");
+      expect(stderr).not.toContain("private");
+      for (const wake of wakes) {
+        s.wake(wake);
+        expect(await s.headless(mode)).toEqual({ response: undefined, stderr: "" });
+      }
+      expect([ok.calls.length, first.calls.length, failed.calls.length, last.calls.length]).toEqual([1, 1, +partial, 1]);
+    });
+  }
+
+  for (const cause of ["settings", "config", "project", "flag", "exhausted"]) {
+    test(`${mode}: distinguish ${cause} from other coverage gaps without leaking data`, async () => {
+      const model = createMockModel({ id: "global", handler: { content: ["unexpected"] } });
+      const chain = cause === "exhausted" ? ["mock/private", "mock/missing"] :
+        cause === "config" ? "private-invalid" : "mock/global";
+      const s = await session({ "writer/one": chain }, [model],
+        cause === "project" || cause === "flag" ? { "writer/one": "mock/private" } : undefined,
+        { global: true, project: cause === "flag" ? "private" : true });
+      s.state.settings = cause !== "settings";
+      const { response, stderr } = await s.headless(mode);
+      expect(response).toBeUndefined();
+      expect(stderr).toMatch(cause === "exhausted" ? /incomplete.*0\/2.*failed.*1.*2/i : /unavailable/i);
+      expect(stderr).not.toMatch(/private|current request/);
+      expect(s.prompts).toEqual([]);
+      expect(model.calls).toHaveLength(0);
+    });
+  }
+
+  for (const cancel of [true, false]) {
+    test(`${mode}: ${cancel ? "cancellation discards" : "deadline keeps"} prior findings during blocked auth`, async () => {
+      const started = Promise.withResolvers<void>();
+      const gate = Promise.withResolvers<void>();
+      const first = createMockModel({ id: "first", handler: { content: ["first finding"] } });
+      const late = createMockModel({ id: "late", handler: { content: ["late"] } });
+      const s = await session({ "writer/one": ["mock/missing", "mock/first", "mock/late"] }, [first, late]);
+      s.state.auth = async id => {
+        if (id === "late") {
+          started.resolve();
+          await gate.promise;
+        }
+      };
+      const { response, stderr } = await s.headless(mode, async () => {
+        await started.promise;
+        if (cancel) s.controller.abort();
+        else s.expire();
+      });
+      gate.resolve();
+      await setImmediate();
+      expect(late.calls).toHaveLength(0);
+      expect(s.findings).toEqual([]);
+      if (cancel) {
+        expect(response).toBeUndefined();
+        expect(stderr).toBe("");
+      } else {
+        expect(response?.additionalContext).toContain("first finding");
+        expect(stderr).toMatch(/incomplete.*1\/3.*failed.*1.*unfinished.*3/i);
+      }
+    });
+  }
+
+  test(`${mode}: deadline aborts an in-flight model and reports zero responses`, async () => {
+    const started = Promise.withResolvers<AbortSignal>();
+    const gate = Promise.withResolvers<void>();
+    const slow = createMockModel({ id: "slow", handler: async (_, options) => {
+      started.resolve(options!.signal!);
+      await gate.promise;
+      return { content: ["late"] };
+    } });
+    const s = await session({ "writer/one": ["mock/slow", "mock/slow"] }, [slow]);
+    const { response, stderr } = await s.headless(mode, async () => {
+      await started.promise;
+      s.expire();
+    });
+    gate.resolve();
+    expect((await started.promise).aborted).toBeTrue();
+    expect(response).toBeUndefined();
+    expect(stderr).toMatch(/incomplete.*0\/2.*unfinished.*1.*2/i);
+    await setImmediate();
+    expect(slow.calls).toHaveLength(1);
+    expect(s.findings).toEqual([]);
+  });
+}
 
 test("manual commands preserve the target; authoring policy stays out of child sessions", async () => {
   const s = await session({}, []);
@@ -373,6 +570,11 @@ test("ordinary exhaustion never substitutes; stale or mismatched rounds cannot a
   for (let i = 2; i <= 5; i++) result = await follow(result.token);
   await expect(follow(old)).rejects.toThrow(/stale/);
   await expect(follow(result.token)).rejects.toThrow(/five/);
+  await expect(s.review()).rejects.toThrow(/finish.*abandon/i);
+  await expect(s.review({ token: result.token })).rejects.toThrow(/finish.*abandon/i);
+  expect(await s.call({ action: "finish", token: result.token })).toEqual({
+    status: "finished", slot: 1, round: 5, revision: result.revision,
+  });
   expect(a.calls).toHaveLength(5);
   expect(b.calls).toHaveLength(0);
 });
@@ -425,16 +627,149 @@ test("plan evidence goes only to consenting reviewers; approval to review is not
   expect(model.calls).toHaveLength(3);
 });
 
-test("only the current audited request skips routine review, including after a synthetic message", async () => {
-  const model = createMockModel({ id: "a", handler: { content: ["PASS"] } });
+for (const source of ["direct result", "bridged call", "rejected call"]) {
+  test(`${source} suppresses only this request through custom, synthetic and steering wakes`, async () => {
+    const model = createMockModel({ id: "a", handler: { content: ["finding"] } });
+    const s = await session({ "writer/one": "mock/a" }, [model], { "writer/one": "mock/a" });
+    if (source === "direct result") {
+      s.event.messages.push({ role: "toolResult", toolName: "audit_review",
+        content: [{ type: "text", text: "private finding" }] } as never);
+    } else if (source === "bridged call") {
+      await s.review();
+    } else {
+      await expect(s.call({ action: "start" })).rejects.toThrow();
+    }
+    for (const wake of wakes) {
+      s.event.messages.push({ ...wake, content: "resume", timestamp: 0 } as never);
+      s.wake(wake);
+      await s.settle();
+      await s.background();
+    }
+    expect(s.prompts.filter(prompt => prompt.includes("current request"))).toEqual([]);
+    expect(s.findings).toEqual([]);
+    expect(model.calls).toHaveLength(source === "bridged call" ? 1 : 0);
+    s.event.messages.push({ role: "user", content: "unrelated request", timestamp: 1 });
+    await s.run();
+    expect(s.findings).toHaveLength(1);
+    expect(JSON.stringify(model.calls.at(-1)!.context)).not.toContain("private finding");
+  });
+}
+
+test("rejected eval audit suppresses print, but merely mentioning the tool does not", async () => {
+  const model = createMockModel({ id: "a", handler: { content: ["finding"] } });
   const s = await session({ "writer/one": "mock/a" }, [model]);
-  await s.review();
-  s.event.messages.push({ role: "toolResult", toolName: "audit_review", content: [{ type: "text", text: "private finding" }] } as never,
-    { role: "user", synthetic: true, content: "resume", timestamp: 0 });
-  await s.run();
+  await expect(s.review({ target: "" })).rejects.toThrow();
+  expect(await s.headless("print")).toEqual({ response: undefined, stderr: "" });
+  expect(model.calls).toHaveLength(0);
+  s.nextRequest();
+  s.event.messages.push({ role: "user", content: "explain audit_review", timestamp: 2 });
+  expect((await s.headless("print")).response?.additionalContext).toContain("finding");
+});
+
+test("only valid review fields and the current token can advance or close an audit", async () => {
+  const model = createMockModel({ id: "a", handler: { content: ["checked"] } });
+  const s = await session({ "writer/one": ["mock/a", "mock/missing"] }, [model]);
+  for (const field of ["stage", "target", "evidence"]) await expect(s.review({ [field]: undefined })).rejects.toThrow();
+  await expect(s.review({ token: "unexpected" })).rejects.toThrow();
+  await expect(s.review({ feedback: "" })).rejects.toThrow();
+  await expect(s.review({ reason: "wrong action" })).rejects.toThrow();
+  const { token } = await s.review();
+  await expect(s.review()).rejects.toThrow(/finish.*abandon/i);
+  await expect(s.review({ token })).rejects.toThrow(/finish.*abandon/i);
+  await expect(s.call({ action: "finish", token })).rejects.toThrow(/last slot/i);
+  await expect(s.call({ action: "abandon", token, reason: " " })).rejects.toThrow();
+  await expect(s.call({ action: "abandon", reason: "stop" })).rejects.toThrow();
+  s.event.session_id = "other";
+  await expect(s.call({ action: "abandon", token, reason: "stop" })).rejects.toThrow();
+  s.event.session_id = "test";
+  const last = await s.review({ action: "next", token, target: "new revision" });
+  expect(last).toMatchObject({ status: "failed", slot: 2 });
+  await expect(s.call({ action: "finish", token })).rejects.toThrow(/stale/);
+  for (const field of ["stage", "target", "evidence", "feedback", "reason"]) {
+    await expect(s.call({ action: "finish", token: last.token, [field]: "design" })).rejects.toThrow();
+  }
+  s.state.writer = false;
+  s.state.settings = false;
+  expect(await s.call({ action: "finish", token: last.token })).toEqual({
+    status: "finished", slot: 2, round: last.round, revision: last.revision,
+  });
+  await expect(s.call({ action: "finish", token: last.token })).rejects.toThrow(/stale/);
   expect(model.calls).toHaveLength(1);
-  s.event.messages.push({ role: "user", content: "unrelated request", timestamp: 1 });
-  await s.run();
-  expect(model.calls).toHaveLength(2);
-  expect(JSON.stringify(model.calls[1].context)).not.toContain("private finding");
+  s.state.writer = s.state.settings = true;
+  expect((await s.review()).slot).toBe(1);
+});
+
+test("a cancelled followup preserves the open token across user input for reasoned abandonment", async () => {
+  const started = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  const model = createMockModel({ id: "a", handler: { content: ["checked"] } });
+  const s = await session({}, [model], { "writer/one": ["mock/a", "mock/a"] });
+  const first = await s.review();
+  const close = { action: "abandon", token: first.token, reason: "superseded document" };
+  s.state.auth = async () => { started.resolve(); await gate.promise; };
+  const cancel = new AbortController();
+  const pending = s.review({ action: "followup", token: first.token, feedback: "retry" }, cancel.signal);
+  await started.promise;
+  await expect(s.call(close)).rejects.toThrow(/pending/);
+  cancel.abort();
+  gate.resolve();
+  await expect(pending).rejects.toThrow();
+  s.nextRequest();
+  await expect(s.review()).rejects.toThrow(/finish.*abandon/i);
+  s.state.ui = false;
+  await expect(s.call({ ...close, target: "unwanted" })).rejects.toThrow();
+  expect(await s.call(close)).toEqual({ status: "abandoned", slot: 1, round: 1, revision: first.revision });
+  await expect(s.call(close)).rejects.toThrow(/stale/);
+  expect(model.calls).toHaveLength(1);
+  s.state.ui = true;
+  expect((await s.review()).slot).toBe(1);
+});
+
+for (const reset of ["session_clear", "session_switch", "session_shutdown"]) {
+  test(`${reset} invalidates the cursor and late audit work even at the same session ID`, async () => {
+    const started = Promise.withResolvers<AbortSignal>();
+    const gate = Promise.withResolvers<void>();
+    const model = createMockModel({ id: "a", handler: async (context, options) => {
+      if (context.messages.length > 1) {
+        started.resolve(options!.signal!);
+        await gate.promise;
+      }
+      return { content: ["checked"] };
+    } });
+    const s = await session({ "writer/one": "mock/a" }, [model]);
+    const { token } = await s.review();
+    const followup = { action: "followup", token, feedback: "retry" };
+    const pending = s.review(followup);
+    const signal = await started.promise;
+    s.reset(reset);
+    gate.resolve();
+    await expect(pending).rejects.toThrow();
+    expect(signal.aborted).toBeTrue();
+    await s.settle();
+    await s.background();
+    expect(s.findings).toHaveLength(1);
+    await expect(s.review(followup)).rejects.toThrow(/stale/);
+    expect((await s.review()).slot).toBe(1);
+  });
+}
+
+test("same-ID clear blocks late interactive delivery and allows a new review", async () => {
+  const started = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  const model = createMockModel({ id: "a", handler: async () => {
+    started.resolve();
+    await gate.promise;
+    return { content: ["finding"] };
+  } });
+  const s = await session({ "writer/one": "mock/a" }, [model]);
+  await s.settle();
+  const pending = s.background();
+  await started.promise;
+  s.reset("session_clear");
+  gate.resolve();
+  await pending;
+  expect(s.findings).toEqual([]);
+  await s.settle();
+  await s.background();
+  expect(s.findings).toHaveLength(1);
 });

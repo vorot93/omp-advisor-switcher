@@ -1,5 +1,17 @@
 import { expect, test } from "bun:test";
-import { parseChains } from "./chains";
+import { parseChains, parseScope } from "./chains";
+
+test("only literal true enables transcripts; invalid flags leave explicit chains usable", () => {
+  const chains = { "a/w": "p/solo" };
+  expect(parseScope(undefined).reviewTranscripts).toBeFalse();
+  expect(parseScope({ chains }).reviewTranscripts).toBeFalse();
+  for (const reviewTranscripts of [true, false, "true", 1, null, {}]) {
+    const input = { chains, reviewTranscripts };
+    expect(parseScope(input).reviewTranscripts).toBe(typeof reviewTranscripts === "boolean" ? reviewTranscripts : "invalid");
+    expect(parseChains(input).get("a/w")).toEqual([["p/solo"]]);
+  }
+  expect(() => parseScope({ chains, reviewTranscripts: true, extra: true })).toThrow("advisorSwitcher.extra");
+});
 
 test("flat lists require every review; only nested lists specify backups", () => {
   const chains = parseChains({ chains: {

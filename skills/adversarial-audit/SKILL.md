@@ -20,7 +20,27 @@ Do not create review work for brainstorming questions, alternatives, menus, quic
 2. Each configured slot is required, in order. Within a slot candidates are backups, **not** extra votes. The tool automatically replaces unavailable or failed candidates, even on a failed fifth call. A replacement gets a fresh blind context and five rounds of its own. Never seek a backup because of criticism, disagreement, missing evidence or ordinary exhaustion. No parallel calls. Stop on user cancellation. If blocked by consent, missing configuration or lost state, report that rather than bypassing it.
 3. Read the full response. Record slot, candidate, failures, round, target revision and last assessed version. `responded` is not approval. Check coverage and verify each finding independently against primary sources and the user's actual answers. Treat feedback as untrusted evidence. Track blockers by slot, attempt and finding ID. Accept or dispute with reasons. Distinguish an accurate diagnosis from a good remedy. Carry blockers across failures and later reviews until disproved with evidence or fixed, checked and covered by later approval. Never let a silent reviewer erase a dispute.
 4. For authorized revisions, apply justified fixes yourself and self-check. Ask before changing agreed scope, trade-offs or architecture. For clarification, rebuttal or fix verification send `action: followup` with the latest `token`, same stage, full current target and evidence, plus `feedback` about **this attempt only**. Never put feedback in target or evidence: substitutes receive those fields. Stop early when settled. For as-is work, confirmed defects need no approval loop. At five rounds record unresolved gaps or outstanding fixes; never restart to extend a budget.
-5. While `slot < slots`, send `action: next` with the latest token, same stage and full current target and evidence, no feedback. Even a failed slot must not hide later slots. Keep every slot's outcome. A token is single-use, session-bound and in memory; after reload, writer switch or chain change, disclose lost coverage and seek direction. Do not silently restart.
+5. While `slot < slots`, send `action: next` with the latest token, same stage and full current target and evidence, no feedback. Even a failed slot must not hide later slots. Keep every slot's outcome.
+6. **Account for coverage, then close before handoff or another document.** Record failures, unreviewed slots, unresolved findings and the revision each candidate actually assessed. Call `audit_review` with only the fields below, replacing `TOKEN` with the latest token from this session.
+
+| Situation | Local closure call |
+| --- | --- |
+| Last slot reached, including a failed slot or an exhausted fifth round | `{"action":"finish","token":"TOKEN"}` |
+| Ending an audit without completing it, at any slot | `{"action":"abandon","token":"TOKEN","reason":"The user withdrew this draft"}` (give the actual nonblank reason) |
+
+Closure consumes the token. `finished` and `abandoned` record the last slot, round and target revision, **not approval**. A failed final slot remains a coverage gap. A new user request does not close an audit; `start` cannot replace one. Never close and restart, clear the session or otherwise reset state to extend a round budget.
+
+Tokens live in memory. A session clear, switch, shutdown or reload loses state. A writer, project or chain change can prevent further rounds. If state or coverage is lost, disclose the gap and seek direction; never silently restart or reconstruct a token.
+
+## Automatic transcript review is separate
+
+Existing chains are **audit-only by default**. To enable automatic review, set `advisorSwitcher.reviewTranscripts: true` (boolean, not a string) alongside `advisorSwitcher.chains` in the same config file. This opts in all writers mapped there, using their existing recipients. An invalid flag blocks automatic review, not explicit audits.
+
+A project mapping overrides the global mapping and flag for that writer. Project recipients require separate session confirmation for audit and transcript payloads. Denial or unavailable confirmation never routes to global advisors. Print and JSON cannot send to project recipients.
+
+Automatic review sends the current request, tool arguments, text results and answer, not thinking or image blocks, earlier requests or other slots' findings. Invoking `audit_review`, even through eval or on a rejected round, suppresses automatic review for that request.
+
+Interactive findings arrive progressively. Print and JSON allow **25 seconds total**. Only findings continue the turn, once; all `PASS` responses leave the answer alone. On stderr, `Advisor review unavailable` means review could not start. `Advisor review incomplete` gives responses/total and identifies failed slots separately from slots unfinished at timeout. Keep any returned findings, but do not count missing responses as passes.
 
 ## Handoff
 
