@@ -34,7 +34,7 @@ Tokens live in memory. A session clear, switch, shutdown or reload loses state. 
 
 ## Automatic transcript review is separate
 
-Existing chains are **audit-only by default**. To enable automatic review, set `advisorSwitcher.reviewTranscripts: true` (boolean, not a string) alongside `advisorSwitcher.chains` in the same config file. This opts in all writers mapped there, using their existing recipients. An invalid flag blocks automatic review, not explicit audits.
+Use `adversarialAudit` as the top-level key in global and project configuration. Chains are **audit-only by default**. To enable automatic review, set `adversarialAudit.reviewTranscripts: true` (boolean, not a string) alongside `adversarialAudit.chains` in the same config file. This opts in all writers mapped there, using their existing recipients. An invalid flag blocks automatic review, not explicit audits.
 
 A project mapping overrides the global mapping and flag for that writer. Project recipients require separate session confirmation for audit and transcript payloads. Denial or unavailable confirmation never routes to global advisors. Print and JSON cannot send to project recipients.
 

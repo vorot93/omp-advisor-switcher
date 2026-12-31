@@ -1,5 +1,5 @@
 {
-  "name": "omp-advisor-switcher",
+  "name": "omp-adversarial-audit",
   "private": true,
   "type": "module",
   "omp": { "extensions": ["./index.ts"], "skills": ["./skills"] },

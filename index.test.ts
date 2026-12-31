@@ -9,9 +9,9 @@ import { createMockModel, registerMockApi, type MockModel } from "@oh-my-pi/pi-a
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { ExtensionAPI, ExtensionContext, SessionStopEvent, SessionStopEventResult } from "@oh-my-pi/pi-coding-agent";
 import { Settings, withActiveSettings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import advisorSwitcher from "./index";
+import adversarialAudit from "./index";
 
-const source = "advisor-switcher-tests";
+const source = "adversarial-audit-tests";
 beforeAll(() => registerMockApi(source));
 afterAll(() => unregisterCustomApis(source));
 
@@ -23,7 +23,7 @@ async function session(chains: Record<string, unknown>, models: MockModel[], pro
   let settings: Settings;
   try {
     const config = (chains: Record<string, unknown>, reviewTranscripts: unknown) =>
-      JSON.stringify({ advisorSwitcher: { chains, reviewTranscripts } });
+      JSON.stringify({ adversarialAudit: { chains, reviewTranscripts } });
     await Bun.write(join(agentDir, "config.yml"), config(chains, flags.global));
     if (project) await Bun.write(join(cwd, ".omp/config.yml"), config(project, flags.project));
     settings = await Settings.loadReadOnly({ cwd, agentDir });
@@ -49,7 +49,7 @@ async function session(chains: Record<string, unknown>, models: MockModel[], pro
   let messageStart: (event: { message: { role: string; synthetic?: boolean; steering?: boolean } }, ctx: ExtensionContext) => void;
   let deadline: (() => void) | undefined;
   let jobs = 0;
-  advisorSwitcher({
+  adversarialAudit({
     zod,
     registerTool(tool: { execute: Audit; parameters: typeof parameters }) {
       audit = tool.execute;

@@ -32,9 +32,9 @@ export interface Scope {
 }
 
 export function parseScope(input: unknown): Scope {
-  const options = input === undefined ? {} : mapping(input, "advisorSwitcher");
+  const options = input === undefined ? {} : mapping(input, "adversarialAudit");
   for (const key of Object.keys(options)) {
-    if (key !== "chains" && key !== "reviewTranscripts") throw new Error(`advisorSwitcher.${key}: unknown option`);
+    if (key !== "chains" && key !== "reviewTranscripts") throw new Error(`adversarialAudit.${key}: unknown option`);
   }
   const { reviewTranscripts = false } = options;
   const result: Scope = {
@@ -42,9 +42,9 @@ export function parseScope(input: unknown): Scope {
     reviewTranscripts: typeof reviewTranscripts === "boolean" ? reviewTranscripts : "invalid",
   };
   if (options.chains === undefined) return result;
-  const chains = mapping(options.chains, "advisorSwitcher.chains");
+  const chains = mapping(options.chains, "adversarialAudit.chains");
   for (const [writer, chain] of Object.entries(chains)) {
-    const path = `advisorSwitcher.chains.${writer}`;
+    const path = `adversarialAudit.chains.${writer}`;
     if (!modelId.test(writer)) throw new Error(`${path}: expected provider/model without an effort`);
     result.chains.set(writer, list(chain, path).map((slot, index) => {
       const slotPath = `${path}[${index}]`;

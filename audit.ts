@@ -124,7 +124,7 @@ export function registerAudit(pi: ExtensionAPI, selectChain: SelectChain, review
         const chain = await selectChain(ctx, writer, session, active, "audit");
         checkSession();
         if (typeof chain === "string") throw new Error(chain);
-        if (!chain.length) throw new Error(`No advisorSwitcher.chains entry for ${writer}`);
+        if (!chain.length) throw new Error(`No adversarialAudit.chains entry for ${writer}`);
         const scope = JSON.stringify([session, ctx.cwd, writer, chain]);
         if (previous && previous.scope !== scope) throw new Error("Audit session, project, writer or chain changed");
         const slot = previous ? previous.slot + (follow ? 0 : 1) : 0;

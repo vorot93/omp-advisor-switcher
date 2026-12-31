@@ -10,7 +10,7 @@ test("only literal true enables transcripts; invalid flags leave explicit chains
     expect(parseScope(input).reviewTranscripts).toBe(typeof reviewTranscripts === "boolean" ? reviewTranscripts : "invalid");
     expect(parseChains(input).get("a/w")).toEqual([["p/solo"]]);
   }
-  expect(() => parseScope({ chains, reviewTranscripts: true, extra: true })).toThrow("advisorSwitcher.extra");
+  expect(() => parseScope({ chains, reviewTranscripts: true, extra: true })).toThrow("adversarialAudit.extra");
 });
 
 test("flat lists require every review; only nested lists specify backups", () => {
@@ -32,7 +32,7 @@ test("long chains preserve late slots and distinct efforts within a slot", () =>
 });
 
 for (const [options, path] of [
-  [{ chain: {} }, "advisorSwitcher.chain"],
+  [{ chain: {} }, "adversarialAudit.chain"],
   [{ chains: [] }, "chains"],
   [{ chains: { "writer": "p/a" } }, "writer"],
   [{ chains: { "a/w#low": "p/a" } }, "a/w#low"],

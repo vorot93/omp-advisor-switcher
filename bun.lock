@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "omp-advisor-switcher",
+      "name": "omp-adversarial-audit",
       "devDependencies": {
         "@oh-my-pi/omptype": "19.8.16",
         "@oh-my-pi/pi-ai": "19.8.16",
