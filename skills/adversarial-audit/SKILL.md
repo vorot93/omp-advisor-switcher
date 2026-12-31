@@ -30,7 +30,7 @@ Do not create review work for brainstorming questions, alternatives, menus, quic
 
 Closure consumes the token. `finished` and `abandoned` record the last slot, round and target revision, **not approval**. A failed final slot remains a coverage gap. A new user request does not close an audit; `start` cannot replace one. Never close and restart, clear the session or otherwise reset state to extend a round budget.
 
-Tokens live in memory. A session clear, switch, shutdown or reload loses state. A writer, project or chain change can prevent further rounds. If state or coverage is lost, disclose the gap and seek direction; never silently restart or reconstruct a token.
+Tokens live in memory. Clearing, switching, branching, shutting down or reloading a session loses audit state. A writer, project or chain change can prevent further rounds. If state or coverage is lost, disclose the gap and seek direction; never silently restart or reconstruct a token.
 
 ## Automatic transcript review is separate
 
@@ -38,7 +38,7 @@ Use `adversarialAudit` as the top-level key in global and project configuration.
 
 A project mapping overrides the global mapping and flag for that writer. Project recipients require separate session confirmation for audit and transcript payloads. Denial or unavailable confirmation never routes to global advisors. Print and JSON cannot send to project recipients.
 
-Automatic review sends the current request, tool arguments, text results and answer, not thinking or image blocks, earlier requests or other slots' findings. Invoking `audit_review`, even through eval or on a rejected round, suppresses automatic review for that request.
+Automatic review sends the current request, tool arguments, text results and answer, not thinking or image blocks, earlier requests or other slots' findings. Invoking `audit_review`, even through eval or on a rejected round, suppresses automatic review for that request. If eval dropped earlier status events, automatic review also skips the request because a rejected audit might no longer be visible.
 
 Interactive findings arrive progressively. Print and JSON allow **25 seconds total**. Only findings continue the turn, once; all `PASS` responses leave the answer alone. On stderr, `Advisor review unavailable` means review could not start. `Advisor review incomplete` gives responses/total and identifies failed slots separately from slots unfinished at timeout. Keep any returned findings, but do not count missing responses as passes.
 

@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { Context, Model } from "@oh-my-pi/pi-ai";
+import { raceWithSignal } from "@oh-my-pi/pi-ai/utils/abort";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 
 export const auditTool = "audit_review";
@@ -54,6 +55,7 @@ export function registerAudit(pi: ExtensionAPI, selectChain: SelectChain, review
     pending = undefined;
   }
   pi.on("session_switch", resetAudit);
+  pi.on("session_branch", resetAudit);
   pi.on("session_clear", resetAudit);
   pi.on("session_shutdown", resetAudit);
   const z = pi.zod;
@@ -121,7 +123,8 @@ export function registerAudit(pi: ExtensionAPI, selectChain: SelectChain, review
         if (ctx.sessionManager.getSessionId() !== session) throw new Error("Audit session changed");
       }
       try {
-        const chain = await selectChain(ctx, writer, session, active, "audit");
+        // Consent, authentication and provider work can outlive cancellation.
+        const chain = await raceWithSignal(selectChain(ctx, writer, session, active, "audit"), active);
         checkSession();
         if (typeof chain === "string") throw new Error(chain);
         if (!chain.length) throw new Error(`No adversarialAudit.chains entry for ${writer}`);
@@ -140,7 +143,7 @@ export function registerAudit(pi: ExtensionAPI, selectChain: SelectChain, review
         if (follow && !resume) throw new Error("No reviewer remains in this slot");
         const models = new Map(ctx.models.list().map(m => [`${m.provider}/${m.id}`, m]));
         // Keep the prior token valid until a replacement round commits.
-        const result = await reviewSlot(chain[slot], models, ctx, fresh, active, resume);
+        const result = await raceWithSignal(reviewSlot(chain[slot], models, ctx, fresh, active, resume), active);
         checkSession();
         if (!result) throw new Error("Audit interrupted");
         const continued = resume && result.index === resume.index;

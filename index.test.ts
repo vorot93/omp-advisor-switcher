@@ -9,6 +9,7 @@ import { createMockModel, registerMockApi, type MockModel } from "@oh-my-pi/pi-a
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { ExtensionAPI, ExtensionContext, SessionStopEvent, SessionStopEventResult } from "@oh-my-pi/pi-coding-agent";
 import { Settings, withActiveSettings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { callSessionTool, type JsStatusEvent, type ToolBridgeOptions } from "@oh-my-pi/pi-coding-agent/eval/js/tool-bridge";
 import adversarialAudit from "./index";
 
 const source = "adversarial-audit-tests";
@@ -64,7 +65,7 @@ async function session(chains: Record<string, unknown>, models: MockModel[], pro
       if (name === "session_stop") stop = handler;
       if (name === "before_agent_start") prepare = handler;
       if (name === "message_start") messageStart = handler as unknown as typeof messageStart;
-      if (["session_clear", "session_switch", "session_shutdown"].includes(name)) {
+      if (["session_clear", "session_switch", "session_branch", "session_shutdown"].includes(name)) {
         const handlers = resets.get(name) ?? [];
         handlers.push(handler as unknown as () => void);
         resets.set(name, handlers);
@@ -154,7 +155,10 @@ async function session(chains: Record<string, unknown>, models: MockModel[], pro
       out.mockRestore();
     }
   }
-  return { run, state, event, notices, prompts, controller, review, call, sent,
+  const bridge = {
+    getToolByName: () => ({ name: "audit_review", parameters, execute: audit }),
+  } as unknown as ToolBridgeOptions["session"];
+  return { run, state, event, notices, prompts, controller, review, call, sent, bridge,
     settle, background, findings, headless, expire: () => deadline!(),
     reset: (name: string) => resets.get(name)!.forEach(handler => handler()),
     wake: (message: Parameters<typeof messageStart>[0]["message"]) => messageStart({ message }, context()),
@@ -655,7 +659,43 @@ for (const source of ["direct result", "bridged call", "rejected call"]) {
   });
 }
 
-test("rejected eval audit suppresses print, but merely mentioning the tool does not", async () => {
+test("schema rejection in the eval bridge suppresses only the current transcript", async () => {
+  const model = createMockModel({ id: "a", handler: { content: ["finding"] } });
+  const s = await session({ "writer/one": "mock/a" }, [model]);
+  const statusEvents: JsStatusEvent[] = [];
+  await expect(callSessionTool("audit_review", { action: "invalid", target: "private draft" }, {
+    session: s.bridge, emitStatus: event => statusEvents.push(event),
+  })).rejects.toThrow(/validation failed/i);
+  s.event.messages.push({
+    role: "toolResult", toolName: "eval", toolCallId: "cell", timestamp: 1, isError: false,
+    content: [{ type: "text", text: "caught the error" }],
+    details: { cells: [{ statusEvents }] },
+  });
+  expect(await s.headless("print")).toEqual({ response: undefined, stderr: "" });
+  expect(model.calls).toHaveLength(0);
+
+  s.nextRequest();
+  s.event.messages.push({ role: "user", content: "unrelated request", timestamp: 2 }, {
+    role: "toolResult", toolName: "eval", toolCallId: "other", timestamp: 3, isError: false,
+    content: [{ type: "text", text: "audit_review" }],
+    details: { cells: [{ statusEvents: [{ op: "log", text: "audit_review" }] }] },
+  });
+  expect((await s.headless("print")).response?.additionalContext).toContain("finding");
+});
+
+test("a truncated eval status log cannot rule out a rejected audit", async () => {
+  const model = createMockModel({ id: "a", handler: { content: ["finding"] } });
+  const s = await session({ "writer/one": "mock/a" }, [model]);
+  s.event.messages.push({
+    role: "toolResult", toolName: "eval", toolCallId: "cell", timestamp: 1, isError: false,
+    content: [], details: { cells: [{ statusEventsElided: 1, statusEvents: [{ op: "read" }] }] },
+  });
+  await s.settle();
+  await s.background();
+  expect(model.calls).toHaveLength(0);
+});
+
+test("rejected audit suppresses print, but merely mentioning the tool does not", async () => {
   const model = createMockModel({ id: "a", handler: { content: ["finding"] } });
   const s = await session({ "writer/one": "mock/a" }, [model]);
   await expect(s.review({ target: "" })).rejects.toThrow();
@@ -712,7 +752,6 @@ test("a cancelled followup preserves the open token across user input for reason
   await started.promise;
   await expect(s.call(close)).rejects.toThrow(/pending/);
   cancel.abort();
-  gate.resolve();
   await expect(pending).rejects.toThrow();
   s.nextRequest();
   await expect(s.review()).rejects.toThrow(/finish.*abandon/i);
@@ -722,10 +761,28 @@ test("a cancelled followup preserves the open token across user input for reason
   await expect(s.call(close)).rejects.toThrow(/stale/);
   expect(model.calls).toHaveLength(1);
   s.state.ui = true;
+  s.state.auth = async () => {};
+  const next = await s.review();
+  gate.resolve();
+  await setImmediate();
+  expect(model.calls).toHaveLength(2);
+  expect((await s.call({ ...close, token: next.token })).status).toBe("abandoned");
+});
+
+test("branching drops the old audit and allows transcript review and a new audit", async () => {
+  const model = createMockModel({ id: "a", handler: { content: ["finding"] } });
+  const s = await session({ "writer/one": "mock/a" }, [model]);
+  const old = await s.review();
+  s.event.session_id = "branch";
+  s.reset("session_branch");
+  await s.settle();
+  await s.background();
+  expect(s.findings).toHaveLength(1);
+  await expect(s.call({ action: "finish", token: old.token })).rejects.toThrow(/stale/);
   expect((await s.review()).slot).toBe(1);
 });
 
-for (const reset of ["session_clear", "session_switch", "session_shutdown"]) {
+for (const reset of ["session_clear", "session_switch", "session_branch", "session_shutdown"]) {
   test(`${reset} invalidates the cursor and late audit work even at the same session ID`, async () => {
     const started = Promise.withResolvers<AbortSignal>();
     const gate = Promise.withResolvers<void>();

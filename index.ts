@@ -4,6 +4,7 @@ import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import type { ExtensionAPI, ExtensionContext, SessionStopEvent } from "@oh-my-pi/pi-coding-agent";
 import { findScopedSettings, type Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { EvalToolDetails, StatusEventLog } from "@oh-my-pi/pi-coding-agent/tools/details/eval";
 import { effortOf, parseScope, type Scope } from "./chains";
 import { auditTool, registerAudit, type SlotResult } from "./audit";
 
@@ -112,6 +113,11 @@ async function reviewSlot(
   return { failures, lastReason };
 }
 
+// The eval bridge records schema failures before the audit tool can run.
+function mayContainAudit(log: StatusEventLog) {
+  return !!log.statusEventsElided || log.statusEvents?.some(event => event.op === auditTool);
+}
+
 function headless(ctx: ExtensionContext) {
   return ctx.mode === "print" || ctx.mode === "json";
 }
@@ -175,6 +181,7 @@ export default function adversarialAudit(pi: ExtensionAPI) {
     if (ctx.agent.kind === "main" && message.role === "user" && !message.synthetic && !message.steering) resetReview();
   });
   pi.on("session_switch", resetReview);
+  pi.on("session_branch", resetReview);
   pi.on("session_clear", resetReview);
   pi.on("session_shutdown", resetReview);
 
@@ -248,7 +255,12 @@ export default function adversarialAudit(pi: ExtensionAPI) {
     if (start < 0) return;
     for (let i = event.messages.length - 1; i > start; i--) {
       const message = event.messages[i];
-      if (message.role === "toolResult" && message.toolName === auditTool) return markAudit();
+      if (message.role !== "toolResult") continue;
+      if (message.toolName === auditTool) return markAudit();
+      if (message.toolName === "eval") {
+        const details = message.details as EvalToolDetails | undefined;
+        if (details && (mayContainAudit(details) || details.cells?.some(mayContainAudit))) return markAudit();
+      }
     }
 
     review = new AbortController();
